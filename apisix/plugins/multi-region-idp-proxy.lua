@@ -13,7 +13,8 @@
 -- Configuration:
 --   proxy_scheme: "https"
 --   proxy_port: 443
---   allowed_region_hosts: ["10.0.0.12", "idp.example.local"] -- optional
+--   allowed_region_hosts: ["10.0.0.12", "idp.example.local", "[2001:db8::2]:8443"]
+--     Entries without a port use proxy_port. IPv6 with a port requires brackets.
 --   exclude_namespaces: ["multi-region", "iam"] -- optional; namespaces to skip
 --   exclude_paths: ["/ems_dashboard_api/auth", ...] -- optional; paths to skip
 --
@@ -21,7 +22,6 @@
 local core     = require("apisix.core")
 local upstream = require("apisix.upstream")
 local ngx      = ngx
-local pairs    = pairs
 
 local plugin_name = "multi-region-idp-proxy"
 
@@ -94,28 +94,41 @@ local function join_cookie(parts)
     return table.concat(out, ";")
 end
 
-local function normalize_host(value)
-    if not value or value == "" then
-        return nil
+-- 返回上游 host、显式端口和用于比较的地址值。
+local function parse_region_addr(addr)
+    if not addr or addr == "" then
+        return
     end
 
-    value = value:gsub("^https?://", "")
-    value = value:gsub("/.*$", "")
-    value = value:gsub("%s+", "")
-
-    if value == "" then
-        return nil
+    local host, port = core.utils.parse_addr(addr)
+    -- parse_addr 也会对非法端口返回 nil，不能把它当成省略端口。
+    if host ~= addr and (not port or not addr:match(":%d+$") or port < 1 or port > 65535) then
+        return
     end
-    return value
+
+    -- 上游节点要求 IPv6 带方括号，比较时用地址值兼容不同写法。
+    local ipv6 = core.utils.parse_ipv6(host)
+    if ipv6 then
+        if host:sub(1, 1) ~= "[" then
+            host = "[" .. host .. "]"
+        end
+        return host, port, ipv6
+    end
+
+    if host:match("^[%w._-]+$") then
+        return host, port, host:lower()
+    end
 end
 
-local function host_allowed(conf, host)
+local function host_allowed(conf, address, port)
     if not conf.allowed_region_hosts or #conf.allowed_region_hosts == 0 then
         return true
     end
 
     for _, allowed in ipairs(conf.allowed_region_hosts) do
-        if host == allowed then
+        local _, allowed_port, allowed_addr = parse_region_addr(allowed)
+        if port == (allowed_port or conf.proxy_port or 443)
+            and core.table.deep_eq(address, allowed_addr) then
             return true
         end
     end
@@ -187,24 +200,29 @@ local function path_excluded(conf, uri)
     return false
 end
 
-local function set_dynamic_upstream(ctx, conf, host)
+local function set_dynamic_upstream(ctx, conf, addr)
     -- 当插件以全局规则运行时,未匹配任何路由的请求走到这里时
     -- ctx.matched_route 为 nil,提前返回以避免下方解引用空路由报错。
     if not ctx.matched_route then
         return
     end
 
-    if not host_allowed(conf, host) then
-        core.log.warn("multi-region-idp-proxy: blocked region host: ", host)
+    local host, port, address = parse_region_addr(addr)
+    if not host then
         return
     end
 
-    local port = conf.proxy_port or 443
-    if host:find(":", 1, true) then
-        -- host already contains port, e.g. "10.0.0.12:8443"
-        local h, p = core.utils.parse_addr(host)
-        host = h
-        port = p
+    local default_port = conf.proxy_port or 443
+    local _, current_port, current_addr = parse_region_addr(ctx.var.http_host or ctx.var.host)
+    if (not port or port == (current_port or default_port))
+        and core.table.deep_eq(address, current_addr) then
+        return
+    end
+
+    port = port or default_port
+    if not host_allowed(conf, address, port) then
+        core.log.warn("multi-region-idp-proxy: blocked region host: ", addr)
+        return
     end
 
     local up_conf = {
@@ -236,6 +254,7 @@ local function set_dynamic_upstream(ctx, conf, host)
     -- 必须同步 upstream_scheme,否则 proxy_pass 会以明文 http 连上游,
     -- 表现为 "400 The plain HTTP request was sent to HTTPS port"。
     upstream.set_scheme(ctx, up_conf)
+    return true
 end
 
 local function handle_from_idp(ctx)
@@ -254,11 +273,13 @@ local function handle_from_idp(ctx)
 end
 
 local function handle_region_url(ctx, conf)
-    local host = normalize_host(cookie("region_url"))
-    if not host then
+    local addr = cookie("region_url"):gsub("^https?://", ""):match("^[^/?#]+")
+    if not set_dynamic_upstream(ctx, conf, addr) then
         return
     end
 
+    -- 只有成功切换上游后，才改写请求并跳过 proxy-rewrite。
+    ctx.skip_proxy_rewrite = true
     local sp_cookie = join_cookie({
         {name = "sessionid", value = cookie("sessionid")},
         {name = "escookie", value = cookie("escookie")},
@@ -272,7 +293,7 @@ local function handle_region_url(ctx, conf)
 
     set_request_header(ctx, "Cookie", sp_cookie)
     set_request_header(ctx, "X-Forwarded-Host", ctx.var.host)
-    set_dynamic_upstream(ctx, conf, host)
+    core.log.warn("multi-region-idp-proxy: branch=region_url")
 end
 
 function _M.rewrite(conf, ctx)
@@ -288,8 +309,6 @@ function _M.rewrite(conf, ctx)
         return
     end
 
-
-
     if raw_cookie:find("region_label=fromidp", 1, true) then
         core.log.warn("multi-region-idp-proxy: branch=from_idp")
         handle_from_idp(ctx)
@@ -297,12 +316,7 @@ function _M.rewrite(conf, ctx)
     end
 
     if raw_cookie:find("region_url=", 1, true) then
-        local region_url = raw_cookie:match("region_url=([^;]+)")
-        if region_url and region_url ~= "" and region_url ~= ctx.var.host then
-            ctx.skip_proxy_rewrite = true
-            handle_region_url(ctx, conf)
-            core.log.warn("multi-region-idp-proxy: branch=region_url")
-        end
+        handle_region_url(ctx, conf)
     end
 end
 
@@ -331,12 +345,13 @@ local function rewrite_location_host(location, new_host)
         return location
     end
 
-    local scheme, host_port, rest = location:match("^(https?://)([^/]+)(.*)$")
+    local scheme, host_port, rest = location:match("^(https?://)([^/?#]+)(.*)$")
     if not scheme or not host_port then
         return location
     end
 
-    local host = host_port:match("^([^:]+)")
+    -- parse_addr 保留 IPv6 的方括号，只有右括号后的冒号才分隔端口。
+    local host = core.utils.parse_addr(host_port)
     if not host or host == new_host then
         return location
     end
